@@ -1,0 +1,27 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x4,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        u'040c04b0',
+        [StringStruct(u'CompanyName', u'PoG DoW'),
+         StringStruct(u'FileDescription', u'SC 4DX — Star Citizen 4D Experience'),
+         StringStruct(u'FileVersion', u'1.0.0.0'),
+         StringStruct(u'InternalName', u'SC-4DX'),
+         StringStruct(u'LegalCopyright', u'PoG DoW — GNU GPL v3'),
+         StringStruct(u'OriginalFilename', u'SC-4DX.exe'),
+         StringStruct(u'ProductName', u'SC 4DX'),
+         StringStruct(u'ProductVersion', u'1.0.0.0')])
+    ]),
+    VarFileInfo([VarStruct(u'Translation', [0x040c, 1200])])
+  ]
+)
