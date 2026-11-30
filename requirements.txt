@@ -1,0 +1,13 @@
+# SC 4DX — dépendances (Python 3.10 à 3.13, Windows 10/11 64 bits)
+sounddevice>=0.4.6
+numpy>=1.24.0
+pynput>=1.7.6
+pystray>=0.19.4
+pillow>=10.0.0
+# Télémétrie gRPC locale de Star Citizen (sans eux : repli automatique sur Game.log)
+grpcio>=1.60
+protobuf>=4.25
+# Compilation de l'exe
+pyinstaller>=6.0.0
+# iCUE (RGB Corsair) — optionnel
+cuesdk>=0.5.0
