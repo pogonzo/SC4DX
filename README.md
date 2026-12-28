@@ -37,20 +37,20 @@ Compatible **Windows 10 et Windows 11 (64 bits)**.
 
 ## Activer la télémétrie de Star Citizen (tutoriel)
 
-Depuis Star Citizen 5.0, le jeu propose une **télémétrie locale officielle** (SDK publié par CIG : [cig-oss/starcitizen-sdk](https://github.com/cig-oss/starcitizen-sdk)) qui diffuse l'état du personnage et du véhicule.
+À partir de **Star Citizen 5.0**, le jeu propose une **télémétrie locale officielle** (SDK publié par CIG : [cig-oss/starcitizen-sdk](https://github.com/cig-oss/starcitizen-sdk)) qui diffuse l'état du personnage et du véhicule.
 Elle écoute uniquement sur ta machine (`127.0.0.1`, port 2942), en lecture seule, et **n'est pas activée par défaut**. SC 4DX s'y connecte, lit le schéma dans ton `StarCitizen.exe` et en déduit les événements. Il n'envoie rien au jeu (aucune action déclenchée).
 
-**1. Active le serveur.** Dans `StarCitizen\LIVE\user.cfg` (à créer s'il n'existe pas), ajoute :
+**1. Active le serveur** (au choix, source : [documentation officielle de la télémétrie 5.0.0](https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/telemetry/)) :
+- **Dans le jeu (le plus simple)** : *Options → Comms, FOIP, VR & Head Tracking*, mets **Game Telemetry** sur **Yes**. Le service démarre aussitôt sur `127.0.0.1:2942`.
+- **Par `user.cfg`** : dans `StarCitizen\LIVE\user.cfg` (à créer s'il n'existe pas), ajoute `server.game.telemetry.enabled = 1`, puis relance le jeu.
+- **Par la console du jeu** : `server.game.telemetry.enabled 1` (sans le « = »).
 
-```
-server.game.telemetry.enabled = 1
-```
-
-Puis relance le jeu. (`server.game.telemetry.trigger.actions.enabled` n'est **pas** nécessaire à SC 4DX.)
+`server.game.telemetry.trigger.actions.enabled` n'est **pas** nécessaire : SC 4DX ne fait que lire et ne déclenche aucune action dans le jeu.
 
 **2. Mot de passe (obligatoire).** Chaque connexion doit présenter le mot de passe de télémétrie du jeu :
 - **Automatique (par défaut)** : SC 4DX le lit dans ton profil (`USER\Client\0\Profiles\default\attributes.xml`). Si le jeu n'en a pas encore généré, il le fait au premier lancement avec la télémétrie activée.
 - **Manuel** : copie-le depuis le jeu, *Options → Comms, FOIP, VR & Head Tracking → « Game Telemetry Passphrase »*, puis colle-le dans SC 4DX, *Configurer → Touches & Périph. → Mot de passe de télémétrie* (bouton « Détecter » pour vérifier).
+- Tu peux aussi définir ton propre mot de passe dans `user.cfg` (128 caractères ASCII imprimables au plus) ; laissé vide, le jeu en génère un.
 - Si tu le régénères dans le jeu, SC 4DX relit le nouveau mot de passe à la reconnexion suivante.
 
 Le mot de passe reste sur ton ordinateur (il n'est ni écrit dans le journal ni dans le dump). La connexion locale n'est pas chiffrée (limite du jeu).
@@ -59,9 +59,11 @@ Le mot de passe reste sur ton ordinateur (il n'est ni écrit dans le journal ni 
 
 **4. Vérifie** dans `%APPDATA%\SC4DX\sc_4dx.log` : `TELEM statut : live — premier flux reçu`.
 
+**Usage acceptable** (règles de CIG pour cette télémétrie) : l'usage prévu est l'intégration de matériel et d'applications compagnons. Il est interdit de s'en servir pour automatiser le jeu, obtenir un avantage injuste, nuire au jeu ou aux autres joueurs, ou pirater le jeu ; CIG peut retirer les parties de l'API qui sont détournées. SC 4DX ne fait que réagir à ce que le jeu envoie (vibrations, éclairage) et n'envoie aucune commande.
+
 **Si ça ne marche pas**
 - `TELEM statut : auth_failed` : mot de passe absent ou refusé → colle celui des Options du jeu (voir ci-dessus).
-- `TELEM statut : no_telemetry` : le jeu tourne mais le port est fermé → `server.game.telemetry.enabled = 1` absent de `user.cfg`, ou personnage pas encore apparu.
+- `TELEM statut : no_telemetry` : le jeu tourne mais le port est fermé → **Game Telemetry** n'est pas sur **Yes** dans les Options (ou `server.game.telemetry.enabled = 1` absent de `user.cfg`), ou personnage pas encore apparu.
 - `TELEM statut : waiting` : le jeu n'est pas lancé.
 - Sans télémétrie, SC 4DX retombe sur le `Game.log` et sur les touches (moins d'événements).
 
