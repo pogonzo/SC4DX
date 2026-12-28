@@ -1,0 +1,24 @@
+# Données personnelles / locales — ne jamais publier
+config*.json
+*.log
+telemetry_dump*.jsonl
+telemetry_schema*.txt
+telemetry_schema*.desc
+actionmaps*.xml
+StarCitizen.exe
+
+# Build
+build/
+dist/
+*.exe
+*.zip
+__pycache__/
+*.pyc
+*.spec.bak
+
+# Environnements / éditeurs
+.venv/
+venv/
+.idea/
+.vscode/
+Thumbs.db

@@ -11,6 +11,9 @@ block_cipher = None
 datas = [
     ('sc_4dx.ico', '.'),
     ('sc_4dx_256.png', '.'),
+    ('fonts/SairaCondensed-Regular.ttf', 'fonts'),
+    ('fonts/SairaCondensed-SemiBold.ttf', 'fonts'),
+    ('fonts/SairaCondensed-Bold.ttf', 'fonts'),
 ]
 try:                                    # iCUE optionnel : sans cuesdk, l'exe est compilé sans RGB
     import cuesdk

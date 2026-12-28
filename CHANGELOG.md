@@ -1,5 +1,15 @@
 # Journal des versions
 
+## V0.5b
+- **Refonte du design** aux couleurs de StarDeck (fond #0a1220, ambre #f0a020, turquoise) et police **Saira Condensed** (OFL) embarquée, avec repli Bahnschrift puis Consolas.
+- En-tête redessiné avec **pastille d'état de la télémétrie** en direct ; onglets plats lisibles ; boutons, cases, listes et curseurs plus grands avec survol visible ; fenêtre redimensionnable (min. 900×700).
+- Aucun changement de fonctionnement.
+
+## V0.5a
+- **Mot de passe de télémétrie** (obligatoire depuis Star Citizen 5.0) : en-tête `authorization: Bearer …` sur chaque connexion ; lecture automatique dans `attributes.xml` du profil (le plus récent, LIVE/PTU/EPTU) ou saisie manuelle masquée dans *Touches & Périph.* ; relu à chaque reconnexion (régénération en jeu).
+- Nouveau statut `auth_failed` avec message explicite ; attente de 1,5 s sur `RESOURCE_EXHAUSTED` ; le mot de passe n'est jamais journalisé.
+- README : tutoriel de télémétrie réécrit avec les réglages officiels (`server.game.telemetry.enabled`).
+
 ## V0.4k
 - Mises à jour : bouton « Rechercher une mise à jour », lien vers la page GitHub (fenêtre + icône de la barre système), vérification automatique quotidienne **optionnelle** (désactivée par défaut).
 

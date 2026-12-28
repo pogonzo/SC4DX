@@ -16,3 +16,7 @@ SC 4DX est sous GNU GPL v3 ou ultérieure. Il utilise les bibliothèques suivant
 
 Tkinter fait partie de la distribution Python (licence PSF).
 Le fichier `StarCitizen.exe` n'est ni fourni ni copié : SC 4DX lit sur ta machine le schéma de données qu'il contient.
+
+## Saira Condensed (police de l'interface)
+- Copyright 2016 The Saira Project Authors. Licence **SIL Open Font License 1.1** (texte : `fonts/OFL.txt`). Source : https://github.com/google/fonts/tree/main/ofl/sairacondensed
+- Les fichiers de police sont embarqués tels quels, sans modification.

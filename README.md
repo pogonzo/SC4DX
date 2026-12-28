@@ -37,29 +37,35 @@ Compatible **Windows 10 et Windows 11 (64 bits)**.
 
 ## Activer la télémétrie de Star Citizen (tutoriel)
 
-Les versions récentes du jeu (LIVE 4.10.2+ / PTU 5.0) embarquent un serveur local **non documenté** par l'éditeur qui diffuse l'état du personnage et du véhicule.
-Il écoute uniquement sur ta machine (`127.0.0.1`, port 2942) et est en lecture seule. SC 4DX s'y connecte, lit le schéma des données dans ton `StarCitizen.exe` et en déduit les événements.
-Il n'est pas activé par défaut.
+Depuis Star Citizen 5.0, le jeu propose une **télémétrie locale officielle** (SDK publié par CIG : [cig-oss/starcitizen-sdk](https://github.com/cig-oss/starcitizen-sdk)) qui diffuse l'état du personnage et du véhicule.
+Elle écoute uniquement sur ta machine (`127.0.0.1`, port 2942), en lecture seule, et **n'est pas activée par défaut**. SC 4DX s'y connecte, lit le schéma dans ton `StarCitizen.exe` et en déduit les événements. Il n'envoie rien au jeu (aucune action déclenchée).
 
-**1. Active le serveur (choisis selon ton canal)**
+**1. Active le serveur.** Dans `StarCitizen\LIVE\user.cfg` (à créer s'il n'existe pas), ajoute :
 
-| Canal | Action |
-|-------|--------|
-| **LIVE 4.10.x** | Ouvre PowerShell et tape `setx GRPC_CLIENT_SERVER_ENABLED true`. Ferme **complètement** le RSI Launcher (y compris l'icône près de l'horloge) puis relance-le. |
-| **PTU 5.0** | Dans `StarCitizen\PTU\user.cfg`, ajoute `server.game.telemetry.enabled=1` (et, si rien ne répond, `grpc.client.server.enabled=1`). |
+```
+server.game.telemetry.enabled = 1
+```
 
-**2. Lance le jeu et fais apparaître ton personnage.** Le flux démarre quand le personnage est en jeu (pas sur l'écran de menu).
+Puis relance le jeu. (`server.game.telemetry.trigger.actions.enabled` n'est **pas** nécessaire à SC 4DX.)
 
-**3. Vérifie**
-- Dans PowerShell : `Test-NetConnection 127.0.0.1 -Port 2942` → `TcpTestSucceeded : True`.
-- Dans `%APPDATA%\SC4DX\sc_4dx.log`, cherche `TELEM statut : live — premier flux reçu`.
+**2. Mot de passe (obligatoire).** Chaque connexion doit présenter le mot de passe de télémétrie du jeu :
+- **Automatique (par défaut)** : SC 4DX le lit dans ton profil (`USER\Client\0\Profiles\default\attributes.xml`). Si le jeu n'en a pas encore généré, il le fait au premier lancement avec la télémétrie activée.
+- **Manuel** : copie-le depuis le jeu, *Options → Comms, FOIP, VR & Head Tracking → « Game Telemetry Passphrase »*, puis colle-le dans SC 4DX, *Configurer → Touches & Périph. → Mot de passe de télémétrie* (bouton « Détecter » pour vérifier).
+- Si tu le régénères dans le jeu, SC 4DX relit le nouveau mot de passe à la reconnexion suivante.
+
+Le mot de passe reste sur ton ordinateur (il n'est ni écrit dans le journal ni dans le dump). La connexion locale n'est pas chiffrée (limite du jeu).
+
+**3. Lance le jeu et fais apparaître ton personnage.**
+
+**4. Vérifie** dans `%APPDATA%\SC4DX\sc_4dx.log` : `TELEM statut : live — premier flux reçu`.
 
 **Si ça ne marche pas**
-- `TELEM statut : no_telemetry` : le jeu tourne mais le port est fermé → variable ou `user.cfg` non pris en compte (relancer le Launcher complètement).
+- `TELEM statut : auth_failed` : mot de passe absent ou refusé → colle celui des Options du jeu (voir ci-dessus).
+- `TELEM statut : no_telemetry` : le jeu tourne mais le port est fermé → `server.game.telemetry.enabled = 1` absent de `user.cfg`, ou personnage pas encore apparu.
 - `TELEM statut : waiting` : le jeu n'est pas lancé.
 - Sans télémétrie, SC 4DX retombe sur le `Game.log` et sur les touches (moins d'événements).
 
-> Ces réglages sont des fonctions internes et non documentées du jeu : ils peuvent changer ou disparaître à chaque patch.
+> Le schéma peut évoluer à chaque patch du jeu ; SC 4DX le relit dans l'exécutable à chaque démarrage.
 
 **Source des événements** (`%APPDATA%\SC4DX\config.json`) : `"event_source": "telemetry"` (défaut) | `"gamelog"` | `"both"`.
 `kill` et `explosion` n'existent que dans le Game.log → `"both"`.
@@ -108,3 +114,7 @@ Ouvre une *Issue* avec la version, l'heure et quelques lignes de `sc_4dx.log`. L
 ## Licence
 
 © PoG DoW — [GNU General Public License v3.0 ou ultérieure](LICENSE). Dépendances : voir [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+---
+
+SC 4DX est un projet **indépendant**, non affilié ni approuvé par Roberts Space Industries / Cloud Imperium Games. Il est gratuit et non commercial. Support : [Issues GitHub](https://github.com/pogonzo/SC4DX/issues). Confidentialité : voir [PRIVACY.md](PRIVACY.md).

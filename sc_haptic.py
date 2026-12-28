@@ -111,6 +111,7 @@ DEFAULT_CONFIG = {
         "host": "127.0.0.1", "port": 2942,   # 50051 est aussi essayé
         "exe_path": "",                      # "" = auto (Bin64/StarCitizen.exe du canal récent)
         "desc_path": "",                     # schéma .desc fourni à la main (optionnel)
+        "passphrase": "",                    # mot de passe de télémétrie ; "" = lecture automatique dans le profil du jeu
         "dump": False,                       # écrit telemetry_dump.jsonl (diagnostic ; contient santé, solde UEC… : désactivé par défaut)
     },
     "keybinds": {
@@ -182,7 +183,7 @@ DEFAULT_CONFIG = {
 }
 
 # ── Mises à jour (GitHub Releases) ──────────────────────────────────────────────
-APP_VERSION = "0.4k"
+APP_VERSION = "0.5b"
 REPO_URL = "https://github.com/pogonzo/SC4DX"
 RELEASES_URL = REPO_URL + "/releases"
 RELEASES_API = "https://api.github.com/repos/pogonzo/SC4DX/releases/latest"
@@ -1345,6 +1346,80 @@ def find_game_exe(custom: str = "", custom_log: str = "") -> Optional[Path]:
     return cands[0][2] if cands else None
 
 
+# ── Mot de passe de télémétrie (obligatoire depuis Star Citizen 5.0) ────────────
+# Chaque appel gRPC doit porter l'en-tête « authorization: Bearer <mot de passe> ».
+# Le jeu l'enregistre dans le profil : USER\Client\<n>\Profiles\default\attributes.xml
+# (clé GameTelemetryPassphrase) ; il se copie aussi depuis Options > Comms, FOIP, VR & Head Tracking.
+# Le mot de passe n'est JAMAIS écrit dans le journal, le dump ni les messages d'erreur.
+PASSPHRASE_KEY = "GameTelemetryPassphrase"
+_PASSPHRASE_PATTERNS = (
+    re.compile(PASSPHRASE_KEY + r'\s*=\s*"([^"]*)"'),                                  # attribut direct
+    re.compile(r'name\s*=\s*"' + PASSPHRASE_KEY + r'"[^>]*?value\s*=\s*"([^"]*)"', re.S),   # <Attr name=.. value=..>
+    re.compile(r'value\s*=\s*"([^"]*)"[^>]*?name\s*=\s*"' + PASSPHRASE_KEY + r'"', re.S),   # ordre inverse
+    re.compile(r'<' + PASSPHRASE_KEY + r'>([^<]*)</' + PASSPHRASE_KEY + r'>'),          # élément
+)
+
+
+def valid_passphrase(p) -> bool:
+    """128 caractères ASCII imprimables au plus, sans espace en début ni en fin (règle du jeu)."""
+    return (isinstance(p, str) and 0 < len(p) <= 128 and p == p.strip()
+            and all(32 <= ord(c) < 127 for c in p))
+
+
+def parse_passphrase_xml(text: str) -> str:
+    import html
+    for rx in _PASSPHRASE_PATTERNS:
+        m_ = rx.search(text or "")
+        if m_:
+            val = html.unescape(m_.group(1)).strip()
+            if valid_passphrase(val):
+                return val
+    return ""
+
+
+def _game_roots(tcfg: dict, custom_log: str = "") -> list:
+    """Dossiers de canal (LIVE, PTU…) du jeu : exe configuré, Game.log, emplacements connus."""
+    roots = []
+    exe = (tcfg or {}).get("exe_path", "")
+    if exe:
+        roots.append(Path(exe).parent.parent)
+    try:
+        found = find_game_exe(exe, custom_log)
+        if found:
+            roots.append(found.parent.parent)
+    except Exception:
+        pass
+    if custom_log:
+        roots.append(Path(custom_log).parent)
+    roots += [lp.parent for lp in SC_LOG_PATHS]
+    return list(dict.fromkeys(roots))
+
+
+def find_passphrase(tcfg: dict, custom_log: str = "") -> tuple:
+    """(mot de passe, source). Priorité : saisie manuelle, puis attributes.xml le plus récent.
+    source : "manuel" | "profil" | "aucun". Le texte de la source ne contient jamais le mot de passe."""
+    manual = str((tcfg or {}).get("passphrase", "") or "").strip()
+    if manual:
+        return (manual, "manuel") if valid_passphrase(manual) else ("", "manuel invalide")
+    best = None
+    for root in _game_roots(tcfg, custom_log):
+        try:
+            for f in root.glob("USER/Client/*/Profiles/default/attributes.xml"):
+                mt = f.stat().st_mtime
+                if best is None or mt > best[0]:
+                    best = (mt, f)
+        except OSError:
+            continue
+    if best is not None:
+        try:
+            val = parse_passphrase_xml(best[1].read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            val = ""
+        if val:
+            return val, "profil"
+    return "", "aucun"
+
+
 def load_telemetry_schema(tcfg: dict, custom_log: str = "") -> TelemetrySchema:
     """Schéma depuis un .desc fourni, sinon depuis l'exe (avec cache par taille+date)."""
     from google.protobuf import descriptor_pb2
@@ -1734,7 +1809,7 @@ def _game_running() -> bool:
 class TelemetryService:
     """Lit TelemetryStream en tâche de fond et émet des événements SC 4DX.
 
-    Statuts : unavailable · waiting · no_telemetry · incompatible · connected · live
+    Statuts : unavailable · waiting · no_telemetry · incompatible · auth_failed · connected · live
     """
 
     def __init__(self, config: dict, on_event: Callable[[str], None],
@@ -1755,6 +1830,9 @@ class TelemetryService:
                                        self._cfg().get("list_rules") or None)
         self._ingame = False
         self._game_check = 0.0
+        self._auth_failed = False
+        self._retry_s = 2.0
+        self.passphrase_source = "aucun"      # « manuel » | « profil » | « aucun » (jamais la valeur)
 
     def _cfg(self) -> dict:
         return self._config.get("telemetry", {}) or {}
@@ -1883,10 +1961,16 @@ class TelemetryService:
         cfg = self._cfg()
         target = f"{cfg.get('host', '127.0.0.1')}:{port}"
         sch = self._schema
+        self._auth_failed = False
+        self._retry_s = 2.0
+        passphrase, self.passphrase_source = find_passphrase(cfg, self._config.get("log_path", ""))
+        metadata = (("authorization", f"Bearer {passphrase}"),) if passphrase else None
+        log.info(f"TELEM mot de passe : {self.passphrase_source}")
         self._channel = grpc.insecure_channel(target, options=[
             ("grpc.enable_http_proxy", 0),
             ("grpc.max_receive_message_length", 16 * 1024 * 1024)])
-        self._set_status("connected", f"port {port}")
+        if self.status != "auth_failed":      # évite de clignoter à chaque nouvel essai
+            self._set_status("connected", f"port {port}")
         rpc = self._channel.unary_stream(
             sch.method_path,
             request_serializer=lambda m: m.SerializeToString(),
@@ -1895,7 +1979,7 @@ class TelemetryService:
         dumper = _FrameDumper(APP_DATA_DIR / "telemetry_dump.jsonl") if cfg.get("dump", False) else None
         frames = 0
         try:
-            self._call = rpc(sch.in_cls())
+            self._call = rpc(sch.in_cls(), metadata=metadata)
             for resp in self._call:
                 if not self._running:
                     break
@@ -1916,8 +2000,20 @@ class TelemetryService:
                     self._on_event(ev)
         except grpc.RpcError as e:
             code = e.code() if hasattr(e, "code") else None
-            if self._running and "CANCELLED" not in str(code):
-                log.info(f"TELEM flux interrompu ({code})")
+            cname = getattr(code, "name", str(code))
+            if cname == "UNAUTHENTICATED":
+                self._auth_failed = True
+                self._retry_s = 5.0
+                why = {"aucun": "aucun mot de passe trouvé dans ton profil Star Citizen",
+                       "manuel invalide": "le mot de passe saisi est invalide (128 caractères ASCII max, sans espace aux extrémités)"
+                       }.get(self.passphrase_source, "mot de passe refusé (régénéré dans le jeu ?)")
+                self._set_status("auth_failed", why + " — copie-le depuis Options > Comms, FOIP, VR & Head Tracking "
+                                 "dans Configurer > Touches & Périph. > Télémétrie")
+            elif cname == "RESOURCE_EXHAUSTED":
+                self._retry_s = 1.5          # blocage ≈ 1 s après une rafale de mots de passe erronés
+                log.info("TELEM limite de tentatives atteinte, nouvel essai dans 1,5 s")
+            elif self._running and "CANCELLED" not in str(code):
+                log.info(f"TELEM flux interrompu ({cname})")
         finally:
             self._call = None
             try:
@@ -1926,8 +2022,9 @@ class TelemetryService:
                 pass
             self._channel = None
             log.info(f"TELEM flux terminé ({frames} trames)")
-            self._set_status("waiting", "flux terminé")
-            self._sleep(2)
+            if not self._auth_failed:
+                self._set_status("waiting", "flux terminé")
+            self._sleep(self._retry_s)
 
 
 # ── ActionMaps XML Parser ─────────────────────────────────────────────────────
@@ -4068,7 +4165,7 @@ class DeviceTab:
     reload() fait l'inverse. Un périphérique désactivé n'est plus écouté (voir effective_keybinds)
     mais ses bindings sont conservés pour le jour où on le réactive.
     """
-    BG, DIM, TXT, ACCENT = "#090d18", "#4a5a80", "#c8d8ff", "#00d4ff"
+    BG, DIM, TXT, ACCENT = "#0a1220", "#6b8196", "#cfe0ea", "#19e6c1"
 
     def __init__(self, tk, ttk, root, parent, config, actions, on_changed=None,
                  capture=None, detect=None):
@@ -4102,15 +4199,15 @@ class DeviceTab:
         wrap = tk.Frame(parent, bg=BG)
         wrap.pack(fill="x", padx=12, pady=(4, 0))
         tk.Label(wrap, text="Périphériques d'entrée — active ceux que tu utilises, puis associe leurs boutons :",
-                 bg=BG, fg=self.TXT, font=("Consolas", 9)).pack(anchor="w", pady=(0, 4))
+                 bg=BG, fg=self.TXT, font=uf(11)).pack(anchor="w", pady=(0, 4))
         grid = tk.Frame(wrap, bg=BG)
         grid.pack(anchor="w")
-        tk.Label(grid, text="Lumière iCUE", bg=BG, fg=self.DIM, font=("Consolas", 8),
+        tk.Label(grid, text="Lumière iCUE", bg=BG, fg=self.DIM, font=uf(10),
                  anchor="w").grid(row=1, column=0, sticky="w")
-        tk.Label(grid, text="Vibration (%)", bg=BG, fg=self.DIM, font=("Consolas", 8),
+        tk.Label(grid, text="Vibration (%)", bg=BG, fg=self.DIM, font=uf(10),
                  anchor="w").grid(row=2, column=0, sticky="w")
         for i, label in enumerate(self.actions.values()):
-            tk.Label(grid, text=label, bg=BG, fg=self.TXT, font=("Consolas", 9),
+            tk.Label(grid, text=label, bg=BG, fg=self.TXT, font=uf(11),
                      width=18, anchor="w").grid(row=3 + i, column=0, sticky="w", pady=1)
 
         for ci, s in enumerate(SOURCE_ORDER, start=1):
@@ -4120,23 +4217,23 @@ class DeviceTab:
             tk.Checkbutton(grid, text=SOURCE_SHORT[s], variable=self.enabled[s],
                            command=lambda s=s: self._on_toggle(s),
                            bg=BG, fg="#ffffff", activebackground=BG, activeforeground="#ffffff",
-                           selectcolor="#0d1425", highlightthickness=0,
-                           font=("Consolas", 9, "bold"), anchor="w"
+                           selectcolor="#0f1a2c", highlightthickness=0,
+                           font=uf(11), anchor="w"
                            ).grid(row=0, column=ci, sticky="w", padx=(6, 0))
             icue_cb = tk.Checkbutton(grid, text="activée", variable=self.icue[s],
                                      command=self._changed,
                                      bg=BG, fg="#ffffff", activebackground=BG,
-                                     activeforeground="#ffffff", selectcolor="#0d1425",
-                                     highlightthickness=0, font=("Consolas", 8), anchor="w")
+                                     activeforeground="#ffffff", selectcolor="#0f1a2c",
+                                     highlightthickness=0, font=uf(10), anchor="w")
             icue_cb.grid(row=1, column=ci, sticky="w", padx=(6, 0))
             off = tk.Label(grid, text="désactivé", bg=BG, fg=self.DIM,
-                           font=("Consolas", 8, "italic"), anchor="w")
+                           font=uf(10, "italic"), anchor="w")
             off.grid(row=1, column=ci, sticky="w", padx=(6, 0))
             self._off_label[s] = off
             scale = tk.Scale(grid, from_=0, to=200, resolution=5, orient="horizontal",
                              variable=self.intensity[s], length=120, width=10, sliderlength=14,
-                             bg=BG, fg=self.TXT, troughcolor="#0d1425",
-                             highlightthickness=0, bd=0, font=("Consolas", 8))
+                             bg=BG, fg=self.TXT, troughcolor="#0f1a2c",
+                             highlightthickness=0, bd=0, font=uf(10))
             scale.grid(row=2, column=ci, sticky="w", padx=(6, 0))
             scale.bind("<ButtonRelease-1>", lambda e: self._changed())
             self._widgets[s] = [icue_cb, scale]
@@ -4145,8 +4242,8 @@ class DeviceTab:
                 self.cells[s][act] = var
                 cell = tk.Frame(grid, bg=BG)
                 ttk.Entry(cell, textvariable=var, width=9).pack(side="left")
-                btn = tk.Button(cell, text="Rec", bg="#0a1020", fg=self.ACCENT,
-                                font=("Consolas", 8), relief="flat", width=4,
+                btn = tk.Button(cell, text="Rec", bg="#0f1a2c", fg=self.ACCENT,
+                                font=uf(10), relief="flat", width=4,
                                 command=lambda s=s, a=act: self._rec(s, a))
                 btn.pack(side="left", padx=(2, 0))
                 cell.grid(row=3 + ri, column=ci, sticky="w", padx=(6, 0), pady=1)
@@ -4154,15 +4251,15 @@ class DeviceTab:
                 self._rec_buttons[(s, act)] = btn
 
         self.info_var = tk.StringVar(value="")
-        tk.Label(wrap, textvariable=self.info_var, bg=BG, fg=self.DIM, font=("Consolas", 8),
+        tk.Label(wrap, textvariable=self.info_var, bg=BG, fg=self.DIM, font=uf(10),
                  justify="left", anchor="w", wraplength=740).pack(anchor="w", pady=(6, 0))
         tk.Button(wrap, text="↻ Détecter manettes / joysticks", command=self.refresh_detection,
-                  bg=BG, fg=self.ACCENT, font=("Consolas", 8), relief="flat"
+                  bg=BG, fg=self.ACCENT, font=uf(10), relief="flat"
                   ).pack(anchor="w", pady=(2, 0))
         self.status_var = tk.StringVar(value="Rec : clique sur « Rec » dans la colonne du périphérique, "
                                              "puis actionne le bouton (10 s).")
         self.status_label = tk.Label(wrap, textvariable=self.status_var, bg=BG, fg=self.DIM,
-                                     font=("Consolas", 8), justify="left", anchor="w", wraplength=740)
+                                     font=uf(10), justify="left", anchor="w", wraplength=740)
         self.status_label.pack(anchor="w", pady=(2, 0))
 
     # ── affichage ───────────────────────────────────────────────────────────
@@ -4242,13 +4339,13 @@ class DeviceTab:
         threading.Thread(target=_run, daemon=True, name=f"Rec-{s}").start()
 
     def _rec_done(self, s, action, value):
-        self._rec_buttons[(s, action)].config(bg="#0a1020", text="Rec")
+        self._rec_buttons[(s, action)].config(bg="#0f1a2c", text="Rec")
         label = SOURCE_SHORT[s]
         try:
             if value:
                 self.cells[s][action].set(value)
                 log.info(f"Rec : '{value}' capturé ({label}, {action})")
-                self._status(f"{label} : « {self.actions[action]} » ← {value}", "#00ff88")
+                self._status(f"{label} : « {self.actions[action]} » ← {value}", "#1de9b6")
                 self._changed()
             else:
                 self._status(f"{label} : aucune entrée détectée — réessaie.", "#ff9933")
@@ -4301,6 +4398,44 @@ class DeviceTab:
         self.reload(settings=False)
 
 
+# ── Thème de l'interface (palette et police StarDeck) ───────────────────────
+UI_FONT = "Consolas"                    # remplacée par Saira Condensed si elle se charge
+UI_FONT_TK = "Consolas 11"
+UI_COLORS = {"bg": "#0a1220", "panel": "#0f1a2c", "line": "#1d3a52", "text": "#cfe0ea", "muted": "#6b8196",
+             "amber": "#f0a020", "teal": "#19e6c1", "ok": "#1de9b6", "bad": "#ff4d4d"}
+
+
+def uf(size: int = 11, *style) -> tuple:
+    """Police de l'interface : (famille, taille, styles…)."""
+    return (UI_FONT, size) + tuple(style)
+
+
+def load_ui_fonts(root=None) -> str:
+    """Charge Saira Condensed (licence OFL, dossier fonts/) pour la durée du processus (Windows).
+    Repli : Bahnschrift SemiCondensed, puis Consolas. Ne lève jamais d'exception."""
+    global UI_FONT, UI_FONT_TK
+    try:
+        import sys as _s
+        if os.name == "nt":
+            import ctypes
+            base = [Path(getattr(_s, "_MEIPASS", ""))] if getattr(_s, "frozen", False) else []
+            base.append(Path(__file__).resolve().parent)
+            for d in base:
+                for f in sorted((d / "fonts").glob("SairaCondensed-*.ttf")):
+                    ctypes.windll.gdi32.AddFontResourceExW(str(f), 0x10, 0)     # FR_PRIVATE
+        if root is not None:
+            import tkinter.font as tkfont
+            fams = set(tkfont.families(root))
+            for cand in ("Saira Condensed SemiBold", "Saira Condensed", "Bahnschrift SemiCondensed", "Bahnschrift"):
+                if cand in fams:
+                    UI_FONT = cand
+                    break
+        UI_FONT_TK = f"{{{UI_FONT}}} 11"
+    except Exception as e:
+        log.info(f"Police d'interface : repli ({e})")
+    return UI_FONT
+
+
 class ConfigWindow:
     """
     Fenêtre de configuration.
@@ -4345,11 +4480,13 @@ class ConfigWindow:
         self._root = tk.Toplevel(parent)
         self._root.title("SC 4DX — Configuration")
         # Icone heritee de tk_root
-        self._root.configure(bg="#090d18")
-        self._root.geometry("1000x820")
-        self._root.resizable(False, False)
+        self._root.configure(bg="#0a1220")
+        self._root.geometry("1040x860")
+        self._root.minsize(900, 700)
+        self._root.resizable(True, True)
 
         from tkinter import ttk, messagebox
+        load_ui_fonts(self._root)
 
         # ── WM_DELETE_WINDOW : croix Windows native ──────────────────────────
         # Dialogue de confirmation avant fermeture définitive
@@ -4385,63 +4522,110 @@ class ConfigWindow:
                 self._root.after(50, self._root.withdraw)
         self._root.bind("<Unmap>", _on_minimize)
 
-        # Style
+        # Style (palette StarDeck : fond bleu nuit, accents ambre et turquoise)
+        C = UI_COLORS
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure(".", background="#090d18", foreground="#c8d8ff",
-                        fieldbackground="#0d1425", selectbackground="#1e2f55")
-        style.configure("TLabel",       background="#090d18", foreground="#c8d8ff", font=("Consolas", 9))
-        style.configure("TButton",      background="#1e2f55", foreground="#f0820a", font=("Consolas", 9))
-        style.configure("TCheckbutton", background="#090d18", foreground="#c8d8ff")
-        style.configure("TCombobox",    fieldbackground="#0d1425", foreground="#c8d8ff")
-        style.configure("TScale",       background="#090d18", troughcolor="#0d1425")
-        # Onglets : fond #a35a07, texte #ffaa33
-        style.configure("TNotebook",               background="#090d18", borderwidth=0)
-        style.configure("TNotebook.Tab",           background="#a35a07", foreground="#ffaa33",
-                        font=("Consolas", 9, "bold"), padding=[10, 4])
+        style.configure(".", background=C["bg"], foreground=C["text"], fieldbackground=C["panel"],
+                        selectbackground=C["line"], selectforeground=C["text"], bordercolor=C["line"],
+                        lightcolor=C["line"], darkcolor=C["line"], focuscolor=C["bg"], font=uf(11))
+        style.configure("TLabel", background=C["bg"], foreground=C["text"], font=uf(11))
+        style.configure("TFrame", background=C["bg"])
+        style.configure("TButton", background=C["panel"], foreground=C["amber"], font=uf(11),
+                        borderwidth=1, relief="flat", padding=(12, 5))
+        style.map("TButton", background=[("active", C["line"]), ("pressed", C["line"])],
+                  foreground=[("active", C["teal"]), ("disabled", C["muted"])],
+                  bordercolor=[("active", C["teal"])])
+        style.configure("TCheckbutton", background=C["bg"], foreground=C["text"], font=uf(11),
+                        indicatorbackground=C["panel"], indicatorforeground=C["teal"])
+        style.map("TCheckbutton", foreground=[("active", C["teal"])],
+                  indicatorbackground=[("selected", C["line"]), ("active", C["line"])],
+                  background=[("active", C["bg"])])
+        style.configure("TEntry", fieldbackground=C["panel"], foreground=C["text"], insertcolor=C["teal"],
+                        bordercolor=C["line"], padding=4)
+        style.map("TEntry", bordercolor=[("focus", C["teal"])])
+        style.configure("TScale", background=C["bg"], troughcolor=C["panel"], bordercolor=C["line"])
+        style.configure("Horizontal.TScale", background=C["bg"], troughcolor=C["panel"])
+        style.configure("TScrollbar", background=C["line"], troughcolor=C["panel"], bordercolor=C["bg"],
+                        arrowcolor=C["amber"])
+        # Onglets : plats, texte atténué ; l'actif passe en ambre sur fond de panneau
+        style.configure("TNotebook", background=C["bg"], borderwidth=0, tabmargins=[0, 0, 0, 0])
+        style.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"],
+                        font=uf(12), padding=[18, 8], borderwidth=0)
         style.map("TNotebook.Tab",
-                  background=[("selected", "#c47010"), ("active", "#b86808")],
-                  foreground=[("selected", "#ffe066"), ("active", "#ffd044")])
-        # Menus déroulants (Combobox dropdown list)
-        style.configure("TCombobox",
-                        fieldbackground="#0d1425", background="#a35a07",
-                        foreground="#ffaa33", arrowcolor="#ffaa33",
-                        selectbackground="#a35a07", selectforeground="#ffe066")
+                  background=[("selected", C["line"]), ("active", "#14263a")],
+                  foreground=[("selected", C["amber"]), ("active", C["teal"])])
+        # Menus déroulants
+        style.configure("TCombobox", fieldbackground=C["panel"], background=C["line"],
+                        foreground=C["text"], arrowcolor=C["amber"], bordercolor=C["line"],
+                        selectbackground=C["panel"], selectforeground=C["teal"], padding=4)
         style.map("TCombobox",
-                  fieldbackground=[("readonly", "#0d1425")],
-                  foreground=[("readonly", "#ffaa33")],
-                  background=[("active", "#b86808"), ("!active", "#a35a07")])
-        # Popup list (option_add affecte la Listbox interne du Combobox)
-        self._root.option_add("*TCombobox*Listbox.background",  "#0d1425")
-        self._root.option_add("*TCombobox*Listbox.foreground",  "#ffaa33")
-        self._root.option_add("*TCombobox*Listbox.selectBackground", "#a35a07")
-        self._root.option_add("*TCombobox*Listbox.selectForeground", "#ffe066")
-        self._root.option_add("*TCombobox*Listbox.font",        "Consolas 9")
+                  fieldbackground=[("readonly", C["panel"])],
+                  foreground=[("readonly", C["text"])],
+                  background=[("active", "#14263a"), ("!active", C["line"])],
+                  bordercolor=[("focus", C["teal"])])
+        self._root.option_add("*TCombobox*Listbox.background",  C["panel"])
+        self._root.option_add("*TCombobox*Listbox.foreground",  C["text"])
+        self._root.option_add("*TCombobox*Listbox.selectBackground", C["line"])
+        self._root.option_add("*TCombobox*Listbox.selectForeground", C["amber"])
+        self._root.option_add("*TCombobox*Listbox.font",        uf(11))
 
-        # ── En-tête ──
-        tk.Label(self._root, text=f"SC 4DX  v{APP_VERSION}-test", bg="#090d18", fg="#f0a020",
-                 font=("Consolas", 13, "bold")).pack(pady=(10, 0))
-        tk.Label(self._root, text="by PoGonZo", bg="#090d18", fg="#c87010",
-                 font=("Consolas", 8, "italic")).pack(pady=(0, 2))
-        tk.Label(self._root, text="Transducteurs haptiques · Ampli USB/AUX · Star Citizen", bg="#090d18", fg="#4a5a80",
-                 font=("Consolas", 8)).pack(pady=(0, 6))
-        tk.Frame(self._root, bg="#1e2f55", height=1).pack(fill="x", padx=10)
+        # Widgets Tk classiques : zones de clic plus grandes, survol visible, curseur main
+        for pat, val in (("*Button.padX", 12), ("*Button.padY", 4), ("*Button.cursor", "hand2"),
+                         ("*Button.activeBackground", C["line"]), ("*Button.activeForeground", C["teal"]),
+                         ("*Button.highlightThickness", 0), ("*Checkbutton.activeForeground", C["teal"]),
+                         ("*Checkbutton.activeBackground", C["bg"]), ("*Checkbutton.selectColor", C["panel"]),
+                         ("*Checkbutton.cursor", "hand2"), ("*Radiobutton.activeForeground", C["teal"]),
+                         ("*Radiobutton.activeBackground", C["bg"]), ("*Radiobutton.selectColor", C["panel"]),
+                         ("*Scale.troughColor", C["panel"]), ("*Scale.activeBackground", C["amber"]),
+                         ("*Scale.highlightThickness", 0), ("*Listbox.selectBackground", C["line"]),
+                         ("*Listbox.selectForeground", C["amber"])):
+            self._root.option_add(pat, val)
+
+        # ── En-tête : titre à gauche, pastille d'état de la télémétrie à droite ──
+        head = tk.Frame(self._root, bg=C["bg"])
+        head.pack(fill="x", padx=14, pady=(10, 6))
+        tk.Label(head, text="SC 4DX", bg=C["bg"], fg=C["amber"], font=uf(24)).pack(side="left")
+        tk.Label(head, text=f"V{APP_VERSION.upper()}", bg=C["bg"], fg=C["muted"], font=uf(12)
+                 ).pack(side="left", padx=(8, 0), pady=(10, 0))
+        tk.Label(head, text="Transducteurs haptiques · Ampli USB/AUX · iCUE · Star Citizen",
+                 bg=C["bg"], fg=C["muted"], font=uf(11)).pack(side="left", padx=(18, 0), pady=(10, 0))
+        chip = tk.Label(head, text="● TÉLÉMÉTRIE …", bg=C["panel"], fg=C["muted"], font=uf(11),
+                        padx=12, pady=4, bd=0, highlightthickness=1, highlightbackground=C["line"])
+        chip.pack(side="right")
+        _CHIP = {"live": ("● TÉLÉMÉTRIE EN DIRECT", C["ok"]), "connected": ("● CONNECTÉ…", C["teal"]),
+                 "waiting": ("● JEU NON LANCÉ", C["muted"]), "no_telemetry": ("● TÉLÉMÉTRIE DÉSACTIVÉE", C["amber"]),
+                 "auth_failed": ("● MOT DE PASSE REFUSÉ", C["bad"]), "incompatible": ("● SCHÉMA INCOMPATIBLE", C["bad"]),
+                 "unavailable": ("● GRPC ABSENT", C["bad"]), "off": ("● TÉLÉMÉTRIE INACTIVE", C["muted"])}
+
+        def _tick_chip():
+            try:
+                if not chip.winfo_exists():
+                    return
+                svc = getattr(self._ctrl, "_telemetry", None)
+                txt, col = _CHIP.get(getattr(svc, "status", "off"), ("● …", C["muted"]))
+                chip.config(text=txt, fg=col)
+                chip.after(1000, _tick_chip)
+            except Exception:
+                pass
+        _tick_chip()
+        tk.Frame(self._root, bg=C["amber"], height=1).pack(fill="x", padx=14)
 
         # ── Pied de fenêtre : mises à jour + page du projet ──
-        foot = tk.Frame(self._root, bg="#090d18")
+        foot = tk.Frame(self._root, bg="#0a1220")
         foot.pack(side="bottom", fill="x", padx=10, pady=(0, 6))
-        tk.Frame(self._root, bg="#1e2f55", height=1).pack(side="bottom", fill="x", padx=10)
+        tk.Frame(self._root, bg="#1d3a52", height=1).pack(side="bottom", fill="x", padx=10)
         upd_var = tk.BooleanVar(value=bool(self._config.get("update_check", False)))
         tk.Checkbutton(foot, text="Vérifier automatiquement les mises à jour (contacte github.com, 1×/jour)",
-                       variable=upd_var, bg="#090d18", fg="#c8d8ff", selectcolor="#0d1425",
-                       activebackground="#090d18", font=("Consolas", 8)).pack(side="left")
-        upd_lbl = tk.Label(foot, text=f"v{APP_VERSION}", bg="#090d18", fg="#4a5a80", font=("Consolas", 8))
+                       variable=upd_var, bg="#0a1220", fg="#cfe0ea", selectcolor="#0f1a2c",
+                       activebackground="#0a1220", font=uf(10)).pack(side="left")
+        upd_lbl = tk.Label(foot, text=f"v{APP_VERSION}", bg="#0a1220", fg="#6b8196", font=uf(10))
         upd_lbl.pack(side="right", padx=(8, 0))
-        tk.Button(foot, text="Page GitHub", bg="#090d18", fg="#f0820a", relief="flat",
-                  font=("Consolas", 8), command=open_releases_page).pack(side="right", padx=4)
+        tk.Button(foot, text="Page GitHub", bg="#0a1220", fg="#f0a020", relief="flat",
+                  font=uf(10), command=open_releases_page).pack(side="right", padx=4)
 
         def _check_now():
-            upd_lbl.config(text="Vérification…", fg="#c8d8ff")
+            upd_lbl.config(text="Vérification…", fg="#cfe0ea")
 
             def _work():
                 res = check_for_update()
@@ -4453,40 +4637,40 @@ class ConfigWindow:
             def _show_result(res):
                 st = res.get("status")
                 if st == "update":
-                    upd_lbl.config(text=f"Nouvelle version {res['latest']} disponible → Page GitHub", fg="#00ff88")
+                    upd_lbl.config(text=f"Nouvelle version {res['latest']} disponible → Page GitHub", fg="#1de9b6")
                 elif st == "uptodate":
-                    upd_lbl.config(text=f"À jour (v{APP_VERSION})", fg="#00ff88")
+                    upd_lbl.config(text=f"À jour (v{APP_VERSION})", fg="#1de9b6")
                 elif st == "none":
-                    upd_lbl.config(text="Aucune release publiée pour l'instant", fg="#c8d8ff")
+                    upd_lbl.config(text="Aucune release publiée pour l'instant", fg="#cfe0ea")
                 else:
-                    upd_lbl.config(text=f"Vérification impossible ({res.get('detail', '')})", fg="#ff3333")
+                    upd_lbl.config(text=f"Vérification impossible ({res.get('detail', '')})", fg="#ff4d4d")
             threading.Thread(target=_work, daemon=True, name="UpdateCheck").start()
 
-        tk.Button(foot, text="Rechercher une mise à jour", bg="#090d18", fg="#f0820a", relief="flat",
-                  font=("Consolas", 8), command=_check_now).pack(side="right", padx=4)
+        tk.Button(foot, text="Rechercher une mise à jour", bg="#0a1220", fg="#f0a020", relief="flat",
+                  font=uf(10), command=_check_now).pack(side="right", padx=4)
 
         nb = ttk.Notebook(self._root)
         nb.pack(fill="both", expand=True, padx=10, pady=5)
 
         # ── Tab : Audio ──
-        f_audio = tk.Frame(nb, bg="#090d18")
+        f_audio = tk.Frame(nb, bg="#0a1220")
         log.info("Building tab: Audio")
         nb.add(f_audio, text=" Audio ")
 
-        tk.Label(f_audio, text="Périphérique de sortie :", bg="#090d18", fg="#c8d8ff",
-                 font=("Consolas", 9)).pack(anchor="w", padx=12, pady=(14, 2))
+        tk.Label(f_audio, text="Périphérique de sortie :", bg="#0a1220", fg="#cfe0ea",
+                 font=uf(11)).pack(anchor="w", padx=12, pady=(14, 2))
 
         # Sélecteur mode USB / AUX
-        mode_row = tk.Frame(f_audio, bg="#090d18")
+        mode_row = tk.Frame(f_audio, bg="#0a1220")
         mode_row.pack(fill="x", padx=12, pady=(0, 4))
-        tk.Label(mode_row, text="Type de sortie :", bg="#090d18", fg="#c8d8ff",
-                 font=("Consolas", 8)).pack(side="left")
+        tk.Label(mode_row, text="Type de sortie :", bg="#0a1220", fg="#cfe0ea",
+                 font=uf(10)).pack(side="left")
         audio_mode_var = tk.StringVar(value=self._config.get("audio_mode", "usb"))
         for _mv, _ml in [("usb", "USB"), ("aux", "AUX / Jack"), ("all", "Tous")]:
             tk.Radiobutton(mode_row, text=_ml, variable=audio_mode_var,
-                           value=_mv, bg="#090d18", fg="#c8d8ff",
-                           selectcolor="#0d1425", activebackground="#090d18",
-                           font=("Consolas", 8)).pack(side="left", padx=(8, 0))
+                           value=_mv, bg="#0a1220", fg="#cfe0ea",
+                           selectcolor="#0f1a2c", activebackground="#0a1220",
+                           font=uf(10)).pack(side="left", padx=(8, 0))
 
         # Charger tous les devices AVANT de créer les widgets qui les référencent
         active_idx = self._ctrl.get_active_device()
@@ -4502,7 +4686,7 @@ class ConfigWindow:
         current = next((f"[{d['index']}] {d['name']}" for d in _init_devs if d["index"] == active_idx), "")
         dev_var.set(current)
 
-        dev_row = tk.Frame(f_audio, bg="#090d18")
+        dev_row = tk.Frame(f_audio, bg="#0a1220")
         dev_row.pack(fill="x", padx=12, pady=2)
         dev_combo = ttk.Combobox(dev_row, textvariable=dev_var, values=_init_names,
                                   state="readonly", width=33)
@@ -4523,15 +4707,15 @@ class ConfigWindow:
                 auto_name = next((f"[{d['index']}] {d['name']}" for d in new_devs
                                    if d["index"] == auto_idx), "")
                 dev_var.set(auto_name)
-                status_label.config(text=f"Device actif : {auto_name}", fg="#00ff88")
-                redet_btn.config(fg="#00ff88", text="✔")
-                redet_btn.after(1500, lambda: redet_btn.config(fg="#00d4ff", text="⟳"))
+                status_label.config(text=f"Device actif : {auto_name}", fg="#1de9b6")
+                redet_btn.config(fg="#1de9b6", text="✔")
+                redet_btn.after(1500, lambda: redet_btn.config(fg="#19e6c1", text="⟳"))
             else:
                 self._ctrl._audio.set_device(None, lock=False)       # rien trouvé pour ce type : silencieux
                 dev_var.set("")
-                status_label.config(text="⚠ MODE SILENCIEUX — aucun device détecté", fg="#ff3333")
-                redet_btn.config(fg="#ff3333", text="✗")
-                redet_btn.after(1500, lambda: redet_btn.config(fg="#00d4ff", text="⟳"))
+                status_label.config(text="⚠ MODE SILENCIEUX — aucun device détecté", fg="#ff4d4d")
+                redet_btn.config(fg="#ff4d4d", text="✗")
+                redet_btn.after(1500, lambda: redet_btn.config(fg="#19e6c1", text="⟳"))
 
         def _apply_device():
             sel = dev_var.get().strip()
@@ -4541,21 +4725,21 @@ class ConfigWindow:
             idx = _parse_device_index(sel, all_devices)
             if idx is not None:
                 self._ctrl._audio.set_device(idx)
-                status_label.config(text=f"Device actif : {sel.split('] ', 1)[-1]}", fg="#00ff88")
-                apply_btn.config(bg="#004d20", fg="#00ff88", text="✔ Appliqué")
-                apply_btn.after(1500, lambda: apply_btn.config(bg="#0a1020", fg="#00d4ff", text="✔ Appliquer"))
+                status_label.config(text=f"Device actif : {sel.split('] ', 1)[-1]}", fg="#1de9b6")
+                apply_btn.config(bg="#004d20", fg="#1de9b6", text="✔ Appliqué")
+                apply_btn.after(1500, lambda: apply_btn.config(bg="#0f1a2c", fg="#19e6c1", text="✔ Appliquer"))
             else:
-                status_label.config(text="⚠ Device introuvable", fg="#ff3333")
+                status_label.config(text="⚠ Device introuvable", fg="#ff4d4d")
 
         audio_mode_var.trace_add("write", _redetect)       # changer de type = ré-actualiser
 
-        redet_btn = tk.Button(dev_row, text="⟳", bg="#090d18", fg="#00d4ff",
-                              font=("Consolas", 9), relief="flat", width=3,
+        redet_btn = tk.Button(dev_row, text="⟳", bg="#0a1220", fg="#19e6c1",
+                              font=uf(11), relief="flat", width=3,
                               command=_redetect)
         redet_btn.pack(side="left", padx=(4, 0))
 
-        apply_btn = tk.Button(dev_row, text="✔ Appliquer", bg="#0a1020", fg="#00d4ff",
-                              font=("Consolas", 8), relief="flat", bd=1,
+        apply_btn = tk.Button(dev_row, text="✔ Appliquer", bg="#0f1a2c", fg="#19e6c1",
+                              font=uf(10), relief="flat", bd=1,
                               command=_apply_device)
         apply_btn.pack(side="left", padx=(4, 0))
 
@@ -4564,15 +4748,15 @@ class ConfigWindow:
         _adn = next((d["name"] for d in all_devices if d["index"] == active_idx), "Non détecté")
         status_label = tk.Label(f_audio,
             text="⚠ MODE SILENCIEUX" if _is_silent else f"Device actif : {_adn}",
-            bg="#090d18", fg="#ff3333" if _is_silent else "#00ff88", font=("Consolas", 8))
+            bg="#0a1220", fg="#ff4d4d" if _is_silent else "#1de9b6", font=uf(10))
         status_label.pack(anchor="w", padx=12, pady=(2, 0))
 
-        tk.Label(f_audio, text="Volume master :", bg="#090d18", fg="#c8d8ff",
-                 font=("Consolas", 9)).pack(anchor="w", padx=12, pady=(14, 2))
+        tk.Label(f_audio, text="Volume master :", bg="#0a1220", fg="#cfe0ea",
+                 font=uf(11)).pack(anchor="w", padx=12, pady=(14, 2))
 
         vol_var = tk.DoubleVar(value=self._config.get("master_volume", 0.8))
-        vol_label = tk.Label(f_audio, text=f"{int(vol_var.get()*100)}%", bg="#090d18", fg="#f0820a",
-                             font=("Consolas", 10))
+        vol_label = tk.Label(f_audio, text=f"{int(vol_var.get()*100)}%", bg="#0a1220", fg="#f0a020",
+                             font=uf(12))
         vol_label.pack(anchor="w", padx=12)
 
         def on_vol(v):
@@ -4581,11 +4765,11 @@ class ConfigWindow:
         ttk.Scale(f_audio, from_=0.0, to=1.0, variable=vol_var, command=on_vol,
                   orient="horizontal", length=350).pack(padx=12, pady=2)
         tk.Label(f_audio, text="Chemin Game.log (laisser vide = auto) :",
-                 bg="#090d18", fg="#c8d8ff", font=("Consolas", 9)).pack(anchor="w", padx=12, pady=(14, 2))
+                 bg="#0a1220", fg="#cfe0ea", font=uf(11)).pack(anchor="w", padx=12, pady=(14, 2))
 
         log_var = tk.StringVar(value=self._config.get("log_path", ""))
 
-        log_row = tk.Frame(f_audio, bg="#090d18")
+        log_row = tk.Frame(f_audio, bg="#0a1220")
         log_row.pack(fill="x", padx=12, pady=(0, 2))
         ttk.Entry(log_row, textvariable=log_var, width=36).pack(side="left")
 
@@ -4601,13 +4785,13 @@ class ConfigWindow:
                 log_var.set(path)
                 _refresh_log_status()
 
-        tk.Button(log_row, text="Parcourir", bg="#0a1020", fg="#00d4ff",
-                  font=("Consolas", 8), relief="flat", bd=1,
+        tk.Button(log_row, text="Parcourir", bg="#0f1a2c", fg="#19e6c1",
+                  font=uf(10), relief="flat", bd=1,
                   command=_browse_log).pack(side="left", padx=(4, 0))
 
         log_status_var = tk.StringVar()
         log_status_lbl = tk.Label(f_audio, textvariable=log_status_var,
-                                   bg="#090d18", font=("Consolas", 8))
+                                   bg="#0a1220", font=uf(10))
         log_status_lbl.pack(anchor="w", padx=12, pady=(0, 4))
 
         def _refresh_log_status():
@@ -4627,20 +4811,20 @@ class ConfigWindow:
             if found:
                 size_kb = found.stat().st_size // 1024
                 log_status_var.set(f"OK : {found.name}  ({size_kb} Ko)")
-                log_status_lbl.config(fg="#00ff88")
+                log_status_lbl.config(fg="#1de9b6")
             else:
                 log_status_var.set("Non trouve — Star Citizen est-il installe ?")
-                log_status_lbl.config(fg="#f0820a")
+                log_status_lbl.config(fg="#f0a020")
 
         _refresh_log_status()
         # Rafraichir le statut quand le champ est modifie manuellement
         log_var.trace_add("write", lambda *_: _refresh_log_status())
 
         # ── Section test son ──
-        tk.Label(f_audio, text="Test sonore :", bg="#090d18", fg="#c8d8ff",
-                 font=("Consolas", 9)).pack(anchor="w", padx=12, pady=(14, 2))
+        tk.Label(f_audio, text="Test sonore :", bg="#0a1220", fg="#cfe0ea",
+                 font=uf(11)).pack(anchor="w", padx=12, pady=(14, 2))
         tk.Label(f_audio, text="Selectionne n'importe quelle sortie Windows pour verifier\nque le son provient bien du bon peripherique.",
-                 bg="#090d18", fg="#4a5a80", font=("Consolas", 8), justify="left").pack(anchor="w", padx=12)
+                 bg="#0a1220", fg="#6b8196", font=uf(10), justify="left").pack(anchor="w", padx=12)
 
         # Sélecteur device test (tous les devices output, pas uniquement USB)
         all_names_test = [f"[{d['index']}] {d['name']}" for d in all_devices]
@@ -4662,29 +4846,29 @@ class ConfigWindow:
         def test_haptic_device():
             self._ctrl.test_fire("explosion")
 
-        btn_row = tk.Frame(f_audio, bg="#090d18")
+        btn_row = tk.Frame(f_audio, bg="#0a1220")
         btn_row.pack(padx=12, pady=6, fill="x")
         tk.Button(btn_row, text="🔊 TEST SORTIE AUDIO",
-                  bg="#0a1020", fg="#00d4ff", font=("Consolas", 9), relief="flat", bd=1,
+                  bg="#0f1a2c", fg="#19e6c1", font=uf(11), relief="flat", bd=1,
                   command=test_on_selected_device).pack(side="left", padx=(0, 6))
         tk.Button(btn_row, text="📳 TEST HAPTIQUE (NS-10G)",
-                  bg="#1a1610", fg="#f0820a", font=("Consolas", 9), relief="flat", bd=1,
+                  bg="#1a1610", fg="#f0a020", font=uf(11), relief="flat", bd=1,
                   command=test_haptic_device).pack(side="left")
 
         # ── Tab : Keybinds ──
-        f_keys = tk.Frame(nb, bg="#090d18")
+        f_keys = tk.Frame(nb, bg="#0a1220")
         log.info("Building tab: Touches")
         nb.add(f_keys, text=" Touches & Périph. ")
 
         # Status actionmaps.xml
         # Chemin actionmaps.xml avec bouton Parcourir
         tk.Label(f_keys, text="Fichier actionmaps.xml :",
-                 bg="#090d18", fg="#c8d8ff", font=("Consolas", 9)
+                 bg="#0a1220", fg="#cfe0ea", font=uf(11)
                  ).pack(anchor="w", padx=12, pady=(10, 2))
 
         am_path_var = tk.StringVar(value=self._config.get("actionmaps_path", ""))
 
-        am_row = tk.Frame(f_keys, bg="#090d18")
+        am_row = tk.Frame(f_keys, bg="#0a1220")
         am_row.pack(fill="x", padx=12, pady=(0, 2))
 
         am_entry = ttk.Entry(am_row, textvariable=am_path_var, width=36)
@@ -4703,13 +4887,13 @@ class ConfigWindow:
                 self._config["actionmaps_path"] = path
                 _refresh_am_status()
 
-        tk.Button(am_row, text="Parcourir", bg="#0a1020", fg="#00d4ff",
-                  font=("Consolas", 8), relief="flat", bd=1,
+        tk.Button(am_row, text="Parcourir", bg="#0f1a2c", fg="#19e6c1",
+                  font=uf(10), relief="flat", bd=1,
                   command=_browse_am).pack(side="left", padx=(4, 0))
 
         am_status_var = tk.StringVar()
         am_status_lbl = tk.Label(f_keys, textvariable=am_status_var,
-                                  bg="#090d18", font=("Consolas", 8))
+                                  bg="#0a1220", font=uf(10))
         am_status_lbl.pack(anchor="w", padx=12, pady=(0, 4))
 
         def _refresh_am_status():
@@ -4719,12 +4903,47 @@ class ConfigWindow:
                 am_status_var.set(
                     f"OK : {len(detected)} action(s) detectee(s) : "
                     + ", ".join(detected.keys()))
-                am_status_lbl.config(fg="#00ff88")
+                am_status_lbl.config(fg="#1de9b6")
             else:
                 am_status_var.set("Fichier non trouve ou aucune action reconnue")
-                am_status_lbl.config(fg="#f0820a")
+                am_status_lbl.config(fg="#f0a020")
 
         _refresh_am_status()
+
+        # ── Télémétrie : mot de passe du jeu (obligatoire depuis Star Citizen 5.0) ──
+        tk.Label(f_keys, text="Mot de passe de télémétrie (laisser vide = lecture automatique dans ton profil) :",
+                 bg="#0a1220", fg="#cfe0ea", font=uf(11)
+                 ).pack(anchor="w", padx=12, pady=(8, 2))
+        pp_var = tk.StringVar(value=(self._config.get("telemetry", {}) or {}).get("passphrase", ""))
+        pp_row = tk.Frame(f_keys, bg="#0a1220")
+        pp_row.pack(fill="x", padx=12, pady=(0, 2))
+        pp_entry = ttk.Entry(pp_row, textvariable=pp_var, width=36, show="•")
+        pp_entry.pack(side="left")
+        pp_status_var = tk.StringVar()
+        pp_status_lbl = tk.Label(f_keys, textvariable=pp_status_var, bg="#0a1220", font=uf(10))
+
+        def _refresh_pp_status(*_):
+            tcfg = dict(self._config.get("telemetry", {}) or {})
+            tcfg["passphrase"] = pp_var.get().strip()
+            _pp, src = find_passphrase(tcfg, self._config.get("log_path", ""))
+            msg = {"manuel": ("Mot de passe saisi à la main.", "#1de9b6"),
+                   "profil": ("Mot de passe lu automatiquement dans ton profil Star Citizen.", "#1de9b6"),
+                   "manuel invalide": ("Mot de passe invalide (128 caractères ASCII max, sans espace aux extrémités).", "#ff4d4d"),
+                   }.get(src, ("Introuvable dans le profil : copie-le depuis Options > Comms, FOIP, VR & Head Tracking "
+                               "(« Game Telemetry Passphrase »).", "#f0a020"))
+            pp_status_var.set(msg[0])
+            pp_status_lbl.config(fg=msg[1])
+
+        def _toggle_pp():
+            shown = pp_entry.cget("show") == ""
+            pp_entry.config(show="•" if shown else "")
+
+        tk.Button(pp_row, text="Afficher", bg="#0f1a2c", fg="#19e6c1", font=uf(10),
+                  relief="flat", bd=1, command=_toggle_pp).pack(side="left", padx=(4, 0))
+        tk.Button(pp_row, text="Détecter", bg="#0f1a2c", fg="#19e6c1", font=uf(10),
+                  relief="flat", bd=1, command=_refresh_pp_status).pack(side="left", padx=(4, 0))
+        pp_status_lbl.pack(anchor="w", padx=12, pady=(0, 4))
+        _refresh_pp_status()
 
         # Post-combustion, train, allumage/arrêt moteur et Quantum viennent de la télémétrie : plus de touche à régler
         # (les anciennes touches restent en config et ne servent que si la télémétrie est indisponible)
@@ -4747,21 +4966,21 @@ class ConfigWindow:
                       "Ces réglages s'appliquent immédiatement.\n"
                       "Les effets ne se déclenchent que lorsque Star Citizen est au premier plan "
                       "(comme pour le clavier).",
-                 bg="#090d18", fg="#4a5a80", font=("Consolas", 8), justify="left"
+                 bg="#0a1220", fg="#6b8196", font=uf(10), justify="left"
                  ).pack(anchor="w", padx=12, pady=(6, 2))
 
-        keys_btn_row = tk.Frame(f_keys, bg="#090d18")
+        keys_btn_row = tk.Frame(f_keys, bg="#0a1220")
         keys_btn_row.pack(fill="x", padx=12, pady=(0, 2))
         am_btn = tk.Button(keys_btn_row, text="⟳ Re-lire actionmaps.xml",
-                           bg="#090d18", fg="#00d4ff", font=("Consolas", 8), relief="flat")
+                           bg="#0a1220", fg="#19e6c1", font=uf(10), relief="flat")
 
         def _resync_am():
             self._config["actionmaps_path"] = am_path_var.get().strip()
             self._ctrl._sync_actionmaps()
             device_tab.reload(settings=False)
             _refresh_am_status()
-            am_btn.config(fg="#00ff88", text="✔ ActionMaps relus")
-            am_btn.after(1500, lambda: am_btn.config(fg="#00d4ff", text="⟳ Re-lire actionmaps.xml"))
+            am_btn.config(fg="#1de9b6", text="✔ ActionMaps relus")
+            am_btn.after(1500, lambda: am_btn.config(fg="#19e6c1", text="⟳ Re-lire actionmaps.xml"))
 
         am_btn.config(command=_resync_am)
         am_btn.pack(side="left")
@@ -4771,44 +4990,44 @@ class ConfigWindow:
             """Remet les bindings par défaut (activations / iCUE / intensités inchangées)."""
             device_tab.reset_defaults()
             self._ctrl.update_config(self._config)
-            reset_btn.config(fg="#00ff88", text="✔ Remis par défaut")
+            reset_btn.config(fg="#1de9b6", text="✔ Remis par défaut")
             reset_btn.after(1500, lambda: reset_btn.config(
                 fg="#ff6644", text="↺ Remettre les bindings par défaut"))
 
         reset_btn = tk.Button(keys_btn_row, text="↺ Remettre les bindings par défaut",
-                              bg="#090d18", fg="#ff6644", font=("Consolas", 8),
+                              bg="#0a1220", fg="#ff6644", font=uf(10),
                               relief="flat", command=_reset_bindings)
         reset_btn.pack(side="left", padx=(14, 0))
 
         # ── Tab : Effets (vibration + lumière iCUE, par event) ──
         log.info("Building tab: Effets")
-        f_fx = tk.Frame(nb, bg="#090d18")
+        f_fx = tk.Frame(nb, bg="#0a1220")
         nb.add(f_fx, text=" Effets ")
         tk.Label(f_fx, text="Effets par event — vibration et éclairage iCUE réglés au même endroit",
-                 bg="#090d18", fg="#c8d8ff", font=("Consolas", 9)).pack(anchor="w", padx=12, pady=(10, 4))
+                 bg="#0a1220", fg="#cfe0ea", font=uf(11)).pack(anchor="w", padx=12, pady=(10, 4))
 
         fx_event_var = tk.StringVar(value=list(HAPTIC_EVENTS.keys())[0])
         vib_event_var = icue_event_var = fx_event_var          # un seul sélecteur pour les deux réglages
         fx_actions = {}                                         # remplis par _build_vib_ui / _build_icue_ui
-        fx_sel_frame = tk.Frame(f_fx, bg="#090d18")
+        fx_sel_frame = tk.Frame(f_fx, bg="#0a1220")
         fx_sel_frame.pack(fill="x", padx=12, pady=(0, 6))
         fx_combo = ttk.Combobox(fx_sel_frame, textvariable=fx_event_var,
                                 values=[f"{k}  ({HAPTIC_EVENTS[k]['label']})" for k in HAPTIC_EVENTS],
                                 state="readonly", width=40)
         fx_combo.pack(side="left")
 
-        fx_btn_row = tk.Frame(f_fx, bg="#090d18")
+        fx_btn_row = tk.Frame(f_fx, bg="#0a1220")
         fx_btn_row.pack(side="bottom", fill="x", padx=12, pady=(4, 8))
-        fx_body = tk.Frame(f_fx, bg="#090d18")
+        fx_body = tk.Frame(f_fx, bg="#0a1220")
         fx_body.pack(fill="both", expand=True, padx=8)
-        f_vib = tk.LabelFrame(fx_body, text=" Vibration ", bg="#090d18", fg="#f0820a",
-                              font=("Consolas", 9), bd=1, relief="groove")
+        f_vib = tk.LabelFrame(fx_body, text=" Vibration ", bg="#0a1220", fg="#f0a020",
+                              font=uf(11), bd=1, relief="groove")
         f_vib.pack(side="left", fill="both", expand=True, padx=(0, 4))
-        f_icue = tk.LabelFrame(fx_body, text=" Éclairage iCUE ", bg="#090d18", fg="#f0820a",
-                               font=("Consolas", 9), bd=1, relief="groove")
+        f_icue = tk.LabelFrame(fx_body, text=" Éclairage iCUE ", bg="#0a1220", fg="#f0a020",
+                               font=uf(11), bd=1, relief="groove")
         f_icue.pack(side="left", fill="both", expand=True, padx=(4, 0))
 
-        vib_layers_frame = tk.Frame(f_vib, bg="#090d18")
+        vib_layers_frame = tk.Frame(f_vib, bg="#0a1220")
         vib_layers_frame.pack(fill="both", expand=True, padx=8, pady=4)
 
         vib_layer_vars = {}   # layer_idx → {freq, duration, gain, wave}
@@ -4826,71 +5045,71 @@ class ConfigWindow:
 
             for li, layer in enumerate(layers):
                 grp = tk.LabelFrame(vib_layers_frame, text=f" Layer {li+1} ",
-                                    bg="#090d18", fg="#f0820a",
-                                    font=("Consolas", 8), bd=1, relief="flat",
-                                    highlightbackground="#1e2f55", highlightthickness=1)
+                                    bg="#0a1220", fg="#f0a020",
+                                    font=uf(10), bd=1, relief="flat",
+                                    highlightbackground="#1d3a52", highlightthickness=1)
                 grp.pack(fill="x", pady=3)
                 vars_d = {}
                 vib_layer_vars[li] = vars_d
 
                 # Fréquence
-                r1 = tk.Frame(grp, bg="#090d18"); r1.pack(fill="x", padx=8, pady=2)
-                tk.Label(r1, text="Fréq (Hz)", bg="#090d18", fg="#4a5a80",
-                         font=("Consolas", 8), width=12, anchor="w").pack(side="left")
+                r1 = tk.Frame(grp, bg="#0a1220"); r1.pack(fill="x", padx=8, pady=2)
+                tk.Label(r1, text="Fréq (Hz)", bg="#0a1220", fg="#6b8196",
+                         font=uf(10), width=12, anchor="w").pack(side="left")
                 fq_v = tk.DoubleVar(value=layer["freq"])
                 vars_d["freq"] = fq_v
-                fq_lbl = tk.Label(r1, text=f"{fq_v.get():.0f}", bg="#090d18", fg="#f0820a",
-                                  font=("Consolas", 9), width=5)
+                fq_lbl = tk.Label(r1, text=f"{fq_v.get():.0f}", bg="#0a1220", fg="#f0a020",
+                                  font=uf(11), width=5)
                 fq_lbl.pack(side="right")
                 tk.Scale(r1, variable=fq_v, from_=10, to=200, orient="horizontal",
-                         bg="#090d18", fg="#c8d8ff", highlightthickness=0, bd=0,
-                         troughcolor="#0d1425", length=200, showvalue=False,
+                         bg="#0a1220", fg="#cfe0ea", highlightthickness=0, bd=0,
+                         troughcolor="#0f1a2c", length=200, showvalue=False,
                          command=lambda v, l=fq_lbl: l.config(text=f"{float(v):.0f}")
                          ).pack(side="left", fill="x", expand=True, padx=(4,4))
 
                 # Durée
-                r2 = tk.Frame(grp, bg="#090d18"); r2.pack(fill="x", padx=8, pady=2)
-                tk.Label(r2, text="Durée (s)", bg="#090d18", fg="#4a5a80",
-                         font=("Consolas", 8), width=12, anchor="w").pack(side="left")
+                r2 = tk.Frame(grp, bg="#0a1220"); r2.pack(fill="x", padx=8, pady=2)
+                tk.Label(r2, text="Durée (s)", bg="#0a1220", fg="#6b8196",
+                         font=uf(10), width=12, anchor="w").pack(side="left")
                 dur_v = tk.DoubleVar(value=layer["duration"])
                 vars_d["duration"] = dur_v
-                dur_lbl = tk.Label(r2, text=f"{dur_v.get():.2f}", bg="#090d18", fg="#f0820a",
-                                   font=("Consolas", 9), width=5)
+                dur_lbl = tk.Label(r2, text=f"{dur_v.get():.2f}", bg="#0a1220", fg="#f0a020",
+                                   font=uf(11), width=5)
                 dur_lbl.pack(side="right")
                 tk.Scale(r2, variable=dur_v, from_=0.05, to=3.0, resolution=0.05,
-                         orient="horizontal", bg="#090d18", fg="#c8d8ff",
-                         highlightthickness=0, bd=0, troughcolor="#0d1425",
+                         orient="horizontal", bg="#0a1220", fg="#cfe0ea",
+                         highlightthickness=0, bd=0, troughcolor="#0f1a2c",
                          length=200, showvalue=False,
                          command=lambda v, l=dur_lbl: l.config(text=f"{float(v):.2f}")
                          ).pack(side="left", fill="x", expand=True, padx=(4,4))
 
                 # Gain
-                r3 = tk.Frame(grp, bg="#090d18"); r3.pack(fill="x", padx=8, pady=2)
-                tk.Label(r3, text="Gain", bg="#090d18", fg="#4a5a80",
-                         font=("Consolas", 8), width=12, anchor="w").pack(side="left")
+                r3 = tk.Frame(grp, bg="#0a1220"); r3.pack(fill="x", padx=8, pady=2)
+                tk.Label(r3, text="Gain", bg="#0a1220", fg="#6b8196",
+                         font=uf(10), width=12, anchor="w").pack(side="left")
                 gain_v = tk.DoubleVar(value=layer["gain"])
                 vars_d["gain"] = gain_v
-                gain_lbl = tk.Label(r3, text=f"{gain_v.get():.2f}", bg="#090d18", fg="#f0820a",
-                                    font=("Consolas", 9), width=5)
+                gain_lbl = tk.Label(r3, text=f"{gain_v.get():.2f}", bg="#0a1220", fg="#f0a020",
+                                    font=uf(11), width=5)
                 gain_lbl.pack(side="right")
                 tk.Scale(r3, variable=gain_v, from_=0.0, to=1.0, resolution=0.01,
-                         orient="horizontal", bg="#090d18", fg="#c8d8ff",
-                         highlightthickness=0, bd=0, troughcolor="#0d1425",
+                         orient="horizontal", bg="#0a1220", fg="#cfe0ea",
+                         highlightthickness=0, bd=0, troughcolor="#0f1a2c",
                          length=200, showvalue=False,
                          command=lambda v, l=gain_lbl: l.config(text=f"{float(v):.2f}")
                          ).pack(side="left", fill="x", expand=True, padx=(4,4))
 
                 # Waveform
-                r4 = tk.Frame(grp, bg="#090d18"); r4.pack(fill="x", padx=8, pady=(2,6))
-                tk.Label(r4, text="Forme onde", bg="#090d18", fg="#4a5a80",
-                         font=("Consolas", 8), width=12, anchor="w").pack(side="left")
+                r4 = tk.Frame(grp, bg="#0a1220"); r4.pack(fill="x", padx=8, pady=(2,6))
+                tk.Label(r4, text="Forme onde", bg="#0a1220", fg="#6b8196",
+                         font=uf(10), width=12, anchor="w").pack(side="left")
                 wave_v = tk.StringVar(value=layer.get("wave","sine"))
                 vars_d["wave"] = wave_v
                 for wname in WAVES:
                     tk.Radiobutton(r4, text=wname, variable=wave_v, value=wname,
-                                   bg="#090d18", fg="#c8d8ff", selectcolor="#0d1425",
-                                   activebackground="#090d18",
-                                   font=("Consolas", 8)).pack(side="left", padx=2)
+                                   bg="#0a1220", fg="#cfe0ea", selectcolor="#0f1a2c",
+                                   activebackground="#0a1220",
+                                   font=uf(10)).pack(side="left", padx=2)
 
             def _apply_vib():
                 raw = vib_event_var.get().split("  ")[0].strip()
@@ -4917,9 +5136,9 @@ class ConfigWindow:
         icue_avail = self._ctrl._icue.available
         icue_status_text = "✔ iCUE connecté — devices RGB actifs" if icue_avail \
                            else "⚠ iCUE non disponible (cuesdk non installé ou iCUE absent)"
-        icue_status_color = "#00ff88" if icue_avail else "#f0820a"
-        tk.Label(f_icue, text=icue_status_text, bg="#090d18", fg=icue_status_color,
-                 font=("Consolas", 8)).pack(anchor="w", padx=12, pady=(10, 2))
+        icue_status_color = "#1de9b6" if icue_avail else "#f0a020"
+        tk.Label(f_icue, text=icue_status_text, bg="#0a1220", fg=icue_status_color,
+                 font=uf(10)).pack(anchor="w", padx=12, pady=(10, 2))
 
         if not icue_avail:
             tk.Label(f_icue,
@@ -4927,7 +5146,7 @@ class ConfigWindow:
                           "  1. python -m pip install cuesdk\n"
                           "  2. iCUE -> Parametres -> Activer le controle tiers\n"
                           "  3. Relancer SC 4DX",
-                     bg="#090d18", fg="#f0820a", font=("Consolas", 8), justify="left"
+                     bg="#0a1220", fg="#f0a020", font=uf(10), justify="left"
                      ).pack(anchor="w", padx=12, pady=(0, 8))
 
         # Activation globale
@@ -4935,18 +5154,18 @@ class ConfigWindow:
             value=self._config.get("icue", {}).get("enabled", True))
         tk.Checkbutton(f_icue, text="Activer les effets iCUE RGB",
                         variable=icue_enabled_var,
-                        bg="#090d18", fg="#c8d8ff", selectcolor="#0d1425",
-                        activebackground="#090d18", font=("Consolas", 9)
+                        bg="#0a1220", fg="#cfe0ea", selectcolor="#0f1a2c",
+                        activebackground="#0a1220", font=uf(11)
                         ).pack(anchor="w", padx=12, pady=(6, 8))
 
-        tk.Frame(f_icue, bg="#1e2f55", height=1).pack(fill="x", padx=10)
+        tk.Frame(f_icue, bg="#1d3a52", height=1).pack(fill="x", padx=10)
 
         # Éditeur par event
         tk.Label(f_icue, text="Couleur et animation par event :",
-                 bg="#090d18", fg="#c8d8ff", font=("Consolas", 9)
+                 bg="#0a1220", fg="#cfe0ea", font=uf(11)
                  ).pack(anchor="w", padx=12, pady=(8, 4))
 
-        icue_edit_frame = tk.Frame(f_icue, bg="#090d18")
+        icue_edit_frame = tk.Frame(f_icue, bg="#0a1220")
         icue_edit_frame.pack(fill="x", padx=12, pady=4)
         icue_ev_vars = {}  # event_id → {r, g, b, anim, duration}
 
@@ -4966,11 +5185,11 @@ class ConfigWindow:
                                        "anim": anv, "duration": durv}
 
             # Prévisualisation couleur
-            preview_frame = tk.Frame(icue_edit_frame, bg="#090d18")
+            preview_frame = tk.Frame(icue_edit_frame, bg="#0a1220")
             preview_frame.pack(fill="x", pady=4)
             preview_canvas = tk.Canvas(preview_frame, width=48, height=24,
-                                       bg="#090d18", highlightthickness=1,
-                                       highlightbackground="#1e2f55")
+                                       bg="#0a1220", highlightthickness=1,
+                                       highlightbackground="#1d3a52")
             preview_canvas.pack(side="left", padx=(0, 8))
 
             def _update_preview(*_):
@@ -4982,16 +5201,16 @@ class ConfigWindow:
             for label, var, color in [
                 ("R", rv, "#ff4444"), ("G", gv, "#44ff44"), ("B", bv, "#4488ff")
             ]:
-                row = tk.Frame(icue_edit_frame, bg="#090d18")
+                row = tk.Frame(icue_edit_frame, bg="#0a1220")
                 row.pack(fill="x", pady=1)
-                tk.Label(row, text=label, bg="#090d18", fg=color,
-                         font=("Consolas", 9, "bold"), width=3).pack(side="left")
-                val_lbl = tk.Label(row, text=f"{var.get():3d}", bg="#090d18",
-                                   fg=color, font=("Consolas", 9), width=4)
+                tk.Label(row, text=label, bg="#0a1220", fg=color,
+                         font=uf(11), width=3).pack(side="left")
+                val_lbl = tk.Label(row, text=f"{var.get():3d}", bg="#0a1220",
+                                   fg=color, font=uf(11), width=4)
                 val_lbl.pack(side="right")
                 tk.Scale(row, variable=var, from_=0, to=255, orient="horizontal",
-                         bg="#090d18", fg="#c8d8ff", highlightthickness=0, bd=0,
-                         troughcolor="#0d1425", length=260, showvalue=False,
+                         bg="#0a1220", fg="#cfe0ea", highlightthickness=0, bd=0,
+                         troughcolor="#0f1a2c", length=260, showvalue=False,
                          command=lambda v, l=val_lbl, vv=var: (
                              l.config(text=f"{int(float(v)):3d}"),
                              _update_preview())
@@ -5000,10 +5219,10 @@ class ConfigWindow:
             _update_preview()
 
             # Champ HEX
-            hex_row = tk.Frame(icue_edit_frame, bg="#090d18")
+            hex_row = tk.Frame(icue_edit_frame, bg="#0a1220")
             hex_row.pack(fill="x", pady=(4, 2))
-            tk.Label(hex_row, text="HEX :", bg="#090d18", fg="#c8d8ff",
-                     font=("Consolas", 9), width=12, anchor="w").pack(side="left")
+            tk.Label(hex_row, text="HEX :", bg="#0a1220", fg="#cfe0ea",
+                     font=uf(11), width=12, anchor="w").pack(side="left")
             hex_var = tk.StringVar()
 
             def _rgb_to_hex():
@@ -5023,7 +5242,7 @@ class ConfigWindow:
             _rgb_to_hex()
 
             hex_entry = ttk.Entry(hex_row, textvariable=hex_var, width=10,
-                                   font=("Consolas", 9))
+                                   font=uf(11))
             hex_entry.pack(side="left", padx=(4, 4))
             hex_entry.bind("<Return>",   _hex_to_rgb)
             hex_entry.bind("<FocusOut>", _hex_to_rgb)
@@ -5032,35 +5251,35 @@ class ConfigWindow:
             for _var in (rv, gv, bv):
                 _var.trace_add("write", lambda *_: _rgb_to_hex())
 
-            tk.Button(hex_row, text="Copier", bg="#0a1020", fg="#00d4ff",
-                      font=("Consolas", 8), relief="flat",
+            tk.Button(hex_row, text="Copier", bg="#0f1a2c", fg="#19e6c1",
+                      font=uf(10), relief="flat",
                       command=lambda: (
                           self._root.clipboard_clear(),
                           self._root.clipboard_append(hex_var.get())
                       )).pack(side="left")
 
             # Animation
-            anim_row = tk.Frame(icue_edit_frame, bg="#090d18")
+            anim_row = tk.Frame(icue_edit_frame, bg="#0a1220")
             anim_row.pack(fill="x", pady=(6, 2))
-            tk.Label(anim_row, text="Animation :", bg="#090d18", fg="#c8d8ff",
-                     font=("Consolas", 9), width=12, anchor="w").pack(side="left")
+            tk.Label(anim_row, text="Animation :", bg="#0a1220", fg="#cfe0ea",
+                     font=uf(11), width=12, anchor="w").pack(side="left")
             for anim_name in iCUEController.ANIM_TYPES:
                 tk.Radiobutton(anim_row, text=anim_name, variable=anv,
-                               value=anim_name, bg="#090d18", fg="#c8d8ff",
-                               selectcolor="#0d1425", activebackground="#090d18",
-                               font=("Consolas", 8)).pack(side="left", padx=4)
+                               value=anim_name, bg="#0a1220", fg="#cfe0ea",
+                               selectcolor="#0f1a2c", activebackground="#0a1220",
+                               font=uf(10)).pack(side="left", padx=4)
 
             # Durée
-            dur_row = tk.Frame(icue_edit_frame, bg="#090d18")
+            dur_row = tk.Frame(icue_edit_frame, bg="#0a1220")
             dur_row.pack(fill="x", pady=2)
-            tk.Label(dur_row, text="Durée (s) :", bg="#090d18", fg="#c8d8ff",
-                     font=("Consolas", 9), width=12, anchor="w").pack(side="left")
-            dur_lbl = tk.Label(dur_row, text=f"{durv.get():.2f}", bg="#090d18",
-                               fg="#f0820a", font=("Consolas", 9), width=5)
+            tk.Label(dur_row, text="Durée (s) :", bg="#0a1220", fg="#cfe0ea",
+                     font=uf(11), width=12, anchor="w").pack(side="left")
+            dur_lbl = tk.Label(dur_row, text=f"{durv.get():.2f}", bg="#0a1220",
+                               fg="#f0a020", font=uf(11), width=5)
             dur_lbl.pack(side="right")
             tk.Scale(dur_row, variable=durv, from_=0.05, to=3.0, resolution=0.05,
-                     orient="horizontal", bg="#090d18", fg="#c8d8ff",
-                     highlightthickness=0, bd=0, troughcolor="#0d1425",
+                     orient="horizontal", bg="#0a1220", fg="#cfe0ea",
+                     highlightthickness=0, bd=0, troughcolor="#0f1a2c",
                      length=260, showvalue=False,
                      command=lambda v, l=dur_lbl: l.config(text=f"{float(v):.2f}")
                      ).pack(side="left", fill="x", expand=True, padx=4)
@@ -5109,36 +5328,36 @@ class ConfigWindow:
             _build_vib_ui()
             _build_icue_ui()
 
-        fx_apply_btn = tk.Button(fx_btn_row, text="✔ APPLIQUER", bg="#1a1610", fg="#00ff88",
-                                 font=("Consolas", 9), relief="flat", command=_fx_apply)
+        fx_apply_btn = tk.Button(fx_btn_row, text="✔ APPLIQUER", bg="#1a1610", fg="#1de9b6",
+                                 font=uf(11), relief="flat", command=_fx_apply)
         fx_apply_btn.pack(side="left", padx=(0, 6))
-        tk.Button(fx_btn_row, text="▶ TESTER (vibration + lumière)", bg="#0a1020", fg="#00d4ff",
-                  font=("Consolas", 9), relief="flat", command=_fx_test).pack(side="left", padx=6)
-        tk.Button(fx_btn_row, text="↺ DÉFAUTS", bg="#1a1610", fg="#f0820a",
-                  font=("Consolas", 9), relief="flat", command=_fx_reset).pack(side="left", padx=6)
+        tk.Button(fx_btn_row, text="▶ TESTER (vibration + lumière)", bg="#0f1a2c", fg="#19e6c1",
+                  font=uf(11), relief="flat", command=_fx_test).pack(side="left", padx=6)
+        tk.Button(fx_btn_row, text="↺ DÉFAUTS", bg="#1a1610", fg="#f0a020",
+                  font=uf(11), relief="flat", command=_fx_reset).pack(side="left", padx=6)
         fx_combo.bind("<<ComboboxSelected>>", _fx_select)
 
         # ── Tab : Events ──
-        f_events = tk.Frame(nb, bg="#090d18")
+        f_events = tk.Frame(nb, bg="#0a1220")
         log.info("Building tab: Events")
         nb.add(f_events, text=" Events ")
 
         tk.Label(f_events, text="Activer / désactiver les feedbacks :",
-                 bg="#090d18", fg="#c8d8ff", font=("Consolas", 9)).pack(anchor="w", padx=12, pady=(14, 6))
+                 bg="#0a1220", fg="#cfe0ea", font=uf(11)).pack(anchor="w", padx=12, pady=(14, 6))
 
         ev_vars = {}
         ev_labels = {ev: HAPTIC_EVENTS[ev]["label"] for ev in HAPTIC_EVENTS}
         enabled = self._config.get("events_enabled", {})
         for ev_id, label in ev_labels.items():
-            row = tk.Frame(f_events, bg="#090d18")
+            row = tk.Frame(f_events, bg="#0a1220")
             row.pack(fill="x", padx=12, pady=2)
             var = tk.BooleanVar(value=enabled.get(ev_id, True))
             ev_vars[ev_id] = var
-            tk.Checkbutton(row, text=label, variable=var, bg="#090d18", fg="#c8d8ff",
-                           selectcolor="#0d1425", activebackground="#090d18",
-                           font=("Consolas", 9)).pack(side="left")
-            tk.Button(row, text="▶", bg="#090d18", fg="#f0820a", relief="flat",
-                      font=("Consolas", 8),
+            tk.Checkbutton(row, text=label, variable=var, bg="#0a1220", fg="#cfe0ea",
+                           selectcolor="#0f1a2c", activebackground="#0a1220",
+                           font=uf(11)).pack(side="left")
+            tk.Button(row, text="▶", bg="#0a1220", fg="#f0a020", relief="flat",
+                      font=uf(10),
                       command=lambda e=ev_id: self._ctrl.trigger(e)).pack(side="right")
 
         # Plus de bouton « Sauvegarder » : enregistrement automatique (voir fin de show())
@@ -5149,6 +5368,7 @@ class ConfigWindow:
             self._config["log_path"]      = log_var.get().strip()
             self._config["usb_detection"]   = usb_det_var.get()
             self._config["update_check"]    = bool(upd_var.get())
+            self._config.setdefault("telemetry", {})["passphrase"] = pp_var.get().strip()
             self._config["audio_mode"]      = audio_mode_var.get()
             self._config["actionmaps_path"] = am_path_var.get().strip()
             self._config.setdefault("icue", {})["enabled"] = icue_enabled_var.get()
@@ -5162,7 +5382,7 @@ class ConfigWindow:
             is_sil = self._ctrl._audio._silent
             status_label.config(
                 text="⚠ MODE SILENCIEUX — NS-10G non détecté" if is_sil else f"Device actif : {new_name}",
-                fg="#ff3333" if is_sil else "#00ff88"
+                fg="#ff4d4d" if is_sil else "#1de9b6"
             )
             log.info("Config saved and applied")
 
@@ -5172,13 +5392,13 @@ class ConfigWindow:
 
         # Checkbox "désactiver détection USB"
         usb_det_var = tk.BooleanVar(value=self._config.get("usb_detection", True))
-        usb_chk_frame = tk.Frame(self._root, bg="#090d18")
+        usb_chk_frame = tk.Frame(self._root, bg="#0a1220")
         usb_chk_frame.pack(fill="x", padx=10, pady=(0,2))
         tk.Checkbutton(usb_chk_frame,
                        text="Détection USB automatique (décocher = sélection manuelle uniquement)",
-                       variable=usb_det_var, bg="#090d18", fg="#4a5a80",
-                       selectcolor="#0d1425", activebackground="#090d18",
-                       font=("Consolas", 8)
+                       variable=usb_det_var, bg="#0a1220", fg="#6b8196",
+                       selectcolor="#0f1a2c", activebackground="#0a1220",
+                       font=uf(10)
                        ).pack(side="left")
 
         # ── Cases à cocher : coche toujours bien visible (blanc) ──
@@ -5189,7 +5409,7 @@ class ConfigWindow:
                     _r, _g, _b = [v / 65535.0 for v in w.winfo_rgb(str(w.cget("fg")))]
                     if (0.2126 * _r + 0.7152 * _g + 0.0722 * _b) < 0.5:
                         w.config(fg="#ffffff")          # fg trop sombre → coche invisible
-                    w.config(activeforeground="#ffffff", selectcolor="#0d1425")
+                    w.config(activeforeground="#ffffff", selectcolor="#0f1a2c")
             except Exception:
                 pass
             for _c in w.winfo_children():
@@ -5215,7 +5435,7 @@ class ConfigWindow:
                 pass
 
         for _v in (audio_mode_var, dev_var, vol_var, log_var, usb_det_var, am_path_var,
-                   icue_enabled_var, upd_var, *ev_vars.values()):
+                   icue_enabled_var, upd_var, pp_var, *ev_vars.values()):
             try:
                 _v.trace_add("write", _autosave)
             except Exception as _e:
