@@ -13,16 +13,18 @@ Compatible **Windows 10 et Windows 11 (64 bits)**.
 
 ## Installation
 
-### Option A — exe prêt à l'emploi (recommandé)
+### Option A — exe prêt à l'emploi (recommandé ; **sans éclairage iCUE**)
 1. Télécharge `SC-4DX-vX.Y-win64.zip` dans l'onglet **Releases** du dépôt.
 2. Vérifie l'empreinte : `certutil -hashfile SC-4DX-vX.Y-win64.zip SHA256` doit donner la valeur de `SHA256SUMS.txt`.
 3. Décompresse où tu veux et lance `SC-4DX.exe` : une icône apparaît près de l'horloge (clic droit → Configurer).
 
+> L'exe publié ne contient pas la bibliothèque iCUE de Corsair (sa licence n'autorise pas expressément de la redistribuer) : vibrations et télémétrie fonctionnent, **pas l'éclairage Corsair**. Pour l'éclairage, utilise l'option B.
+
 > Windows SmartScreen ou ton antivirus peuvent signaler un exe PyInstaller non signé. Vérifie l'empreinte ci-dessus, ou compile toi-même (option B).
 
-### Option B — compiler soi-même
+### Option B — compiler soi-même (avec l'éclairage iCUE)
 1. Installe Python 3.10 à 3.13 (python.org, coche « Add Python to PATH »).
-2. Télécharge le dépôt, double-clique `BUILD.bat` (1 à 2 minutes). L'exe est dans `dist\SC-4DX.exe`.
+2. Télécharge le dépôt, double-clique `BUILD.bat` (1 à 2 minutes). L'exe est dans `dist\SC-4DX.exe`. `BUILD.bat` installe `cuesdk` sur **ta** machine : l'exe obtenu pilote iCUE, pour **ton usage personnel** (ne le redistribue pas, à cause de la DLL Corsair).
 3. Sans compiler : `pip install -r requirements.txt` puis `python sc_haptic.py`.
 
 ---

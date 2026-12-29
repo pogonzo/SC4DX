@@ -11,7 +11,7 @@ SC 4DX est sous GNU GPL v3 ou ultérieure. Il utilise les bibliothèques suivant
 | pillow | MIT-CMU (HPND) |
 | grpcio | Apache-2.0 |
 | protobuf | BSD-3-Clause |
-| cuesdk (iCUE SDK, optionnel) | licence Corsair — la DLL est installée par `pip` sur ta machine ; elle n'est pas fournie dans ce dépôt |
+| cuesdk (iCUE SDK, optionnel) | le wrapper Python est sous licence MIT ; la DLL Corsair qu'il contient reste soumise à la licence de Corsair, qui n'autorise pas expressément la redistribution. **Les exe publiés dans les Releases sont donc compilés sans iCUE** ; si tu compiles toi-même avec `BUILD.bat`, `pip` installe la DLL sur ta machine pour ton usage personnel et tu ne dois pas redistribuer l'exe obtenu |
 | PyInstaller (compilation) | GPL-2.0 avec exception pour les programmes produits |
 
 Tkinter fait partie de la distribution Python (licence PSF).

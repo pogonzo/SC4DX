@@ -20,8 +20,8 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
+          # cuesdk (DLL Corsair) volontairement NON installé : l'exe publié est compilé sans iCUE (licence Corsair, voir THIRD_PARTY_LICENSES.md)
           python -m pip install sounddevice numpy pynput pystray pillow grpcio protobuf pyinstaller
-          python -m pip install cuesdk
       - name: Compilation
         shell: pwsh
         run: python -m PyInstaller sc_haptic.spec --noconfirm --clean

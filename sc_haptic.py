@@ -183,7 +183,7 @@ DEFAULT_CONFIG = {
 }
 
 # ── Mises à jour (GitHub Releases) ──────────────────────────────────────────────
-APP_VERSION = "0.5b"
+APP_VERSION = "0.5c"
 REPO_URL = "https://github.com/pogonzo/SC4DX"
 RELEASES_URL = REPO_URL + "/releases"
 RELEASES_API = "https://api.github.com/repos/pogonzo/SC4DX/releases/latest"
@@ -3149,7 +3149,7 @@ class iCUEController:
                                 CorsairDeviceType, CorsairError)
             log.info("iCUE: cuesdk importe OK")
         except ImportError:
-            log.info("iCUE: cuesdk non installe")
+            log.info("iCUE: cuesdk absent : version sans éclairage iCUE (compile avec BUILD.bat pour l'activer)")
             self._running = False
             return
 

@@ -1,5 +1,10 @@
 # Journal des versions
 
+## V0.5c
+- **Licence Corsair** : les exe publiés sur GitHub sont compilés **sans** la DLL iCUE (le workflow n'installe plus `cuesdk`). L'éclairage iCUE s'obtient en compilant soi-même avec `BUILD.bat`.
+- README : activation de la télémétrie dans les Options du jeu, usage acceptable (doc officielle 5.0.0), procédure avec/sans iCUE ; `THIRD_PARTY_LICENSES.md` corrigé.
+- Message de journal plus clair quand iCUE est absent.
+
 ## V0.5b
 - **Refonte du design** aux couleurs de StarDeck (fond #0a1220, ambre #f0a020, turquoise) et police **Saira Condensed** (OFL) embarquée, avec repli Bahnschrift puis Consolas.
 - En-tête redessiné avec **pastille d'état de la télémétrie** en direct ; onglets plats lisibles ; boutons, cases, listes et curseurs plus grands avec survol visible ; fenêtre redimensionnable (min. 900×700).
